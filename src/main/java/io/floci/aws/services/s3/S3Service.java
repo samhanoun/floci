@@ -66,8 +66,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileSystemException;
@@ -1227,6 +1229,9 @@ public class S3Service implements Resettable, ResourceProvider {
                 : new ObjectEncryption(normalizedServerSideEncryption, effectiveOptions.getSseKmsKeyId());
         object.setServerSideEncryption(encryption.algorithm());
         object.setSseKmsKeyId(encryption.keptKmsKeyId());
+        object.setBucketKeyEnabled(usesBucketKey(bucket, encryption, effectiveOptions.getBucketKeyEnabled()));
+        object.setSseKmsEncryptionContext(keptEncryptionContext(encryption,
+                effectiveOptions.getSseKmsEncryptionContext()));
         if (sseCustomerKey != null) {
             object.setSseCustomerAlgorithm(sseCustomerKey.algorithm());
             object.setSseCustomerKeyMd5(sseCustomerKey.keyMd5());
@@ -5542,6 +5547,11 @@ public class S3Service implements Resettable, ResourceProvider {
                 upload.setDefaultServerSideEncryption(encryption.algorithm());
                 upload.setDefaultSseKmsKeyId(encryption.keptKmsKeyId());
             }
+            ObjectEncryption effective = new ObjectEncryption(upload.effectiveServerSideEncryption(),
+                    upload.effectiveSseKmsKeyId());
+            upload.setBucketKeyEnabled(usesBucketKey(destination, effective, objectOptions.getBucketKeyEnabled()));
+            upload.setSseKmsEncryptionContext(keptEncryptionContext(effective,
+                    objectOptions.getSseKmsEncryptionContext()));
             if (customerKey != null) {
                 upload.setSseCustomerAlgorithm(customerKey.algorithm());
                 upload.setSseCustomerKeyMd5(customerKey.keyMd5());
@@ -6099,6 +6109,8 @@ public class S3Service implements Resettable, ResourceProvider {
                                     .withCacheControl(upload.getCacheControl())
                                     .withServerSideEncryption(upload.effectiveServerSideEncryption())
                                     .withSseKmsKeyId(upload.effectiveSseKmsKeyId())
+                                    .withBucketKeyEnabled(upload.isBucketKeyEnabled())
+                                    .withSseKmsEncryptionContext(upload.getSseKmsEncryptionContext())
                                     .withAcl(upload.getAcl())
                                     .withGrantRead(upload.getGrantRead())
                                     .withGrantWrite(upload.getGrantWrite())
@@ -6363,9 +6375,12 @@ public class S3Service implements Resettable, ResourceProvider {
     /**
      * A KMS key an object, an upload or a write names, as it names it ({@code name}: a key id, an alias or an ARN),
      * with the account a name that is no ARN is read in, null for the caller's, the Region of the bucket it encrypts
-     * in, and the bucket and the key of the object it encrypts, whose ARN is the encryption context S3 sends with it.
+     * in, and the bucket and the key of the object it encrypts, whose ARN, or the bucket's under an S3 Bucket Key
+     * ({@code bucketKey}), is the encryption context S3 sends with it, beside the pairs the object's write provided
+     * ({@code context}, null for none).
      */
-    public record NamedKmsKey(String name, String account, String region, String bucket, String key) {
+    public record NamedKmsKey(String name, String account, String region, String bucket, String key,
+                              boolean bucketKey, Map<String, String> context) {
     }
 
     /**
@@ -6375,10 +6390,11 @@ public class S3Service implements Resettable, ResourceProvider {
      * caller's account, as the {@code PutBucketEncryption} reference says of a default ("If you use a KMS key alias
      * instead, then AWS KMS resolves the key within the requester's account."). Null for a write under no key it
      * names (SSE-S3, SSE-C, or the AWS managed key), one whose encryption the write refuses, or a bucket S3 does not
-     * hold, which the write reports.
+     * hold, which the write reports. The write's S3 Bucket Key choice ({@code bucketKey}, null for none) and the
+     * encryption context pairs it provides ({@code context}) are applied as the write applies them.
      */
     public NamedKmsKey creationKmsKey(String bucketName, String key, String serverSideEncryption, String sseKmsKeyId,
-                                      boolean customerKey) {
+                                      boolean customerKey, Boolean bucketKey, Map<String, String> context) {
         Optional<Bucket> bucket = resolveBucket(bucketName);
         if (bucket.isEmpty()) {
             return null;
@@ -6390,10 +6406,12 @@ public class S3Service implements Resettable, ResourceProvider {
             // The write refuses the encryption itself.
             return null;
         }
-        String name = (algorithm == null && !customerKey ? defaultEncryption(bucket.get())
-                : new ObjectEncryption(algorithm, sseKmsKeyId)).keptKmsKeyId();
+        ObjectEncryption encryption = algorithm == null && !customerKey ? defaultEncryption(bucket.get())
+                : new ObjectEncryption(algorithm, sseKmsKeyId);
+        String name = encryption.keptKmsKeyId();
         return name == null ? null
-                : new NamedKmsKey(name, null, findBucketRegion(bucketName).orElse(null), bucketName, key);
+                : new NamedKmsKey(name, null, findBucketRegion(bucketName).orElse(null), bucketName, key,
+                usesBucketKey(bucket.get(), encryption, bucketKey), keptEncryptionContext(encryption, context));
     }
 
     /**
@@ -6405,7 +6423,8 @@ public class S3Service implements Resettable, ResourceProvider {
     public NamedKmsKey objectKmsKey(S3Object object) {
         String name = object.isDeleteMarker() ? null : object.getSseKmsKeyId();
         return name == null ? null : new NamedKmsKey(name, object.getOwnerAccountId(),
-                findBucketRegion(object.getBucketName()).orElse(null), object.getBucketName(), object.getKey());
+                findBucketRegion(object.getBucketName()).orElse(null), object.getBucketName(), object.getKey(),
+                object.isBucketKeyEnabled(), object.getSseKmsEncryptionContext());
     }
 
     /**
@@ -6439,7 +6458,7 @@ public class S3Service implements Resettable, ResourceProvider {
         String name = upload.effectiveSseKmsKeyId();
         return name == null ? null
                 : new NamedKmsKey(name, upload.getInitiatorAccountId(), findBucketRegion(bucket).orElse(null), bucket,
-                key);
+                key, upload.isBucketKeyEnabled(), upload.getSseKmsEncryptionContext());
     }
 
     /** The encryption condition keys of an upload's parts and completion: what it recorded when created. */
@@ -8261,8 +8280,80 @@ public class S3Service implements Resettable, ResourceProvider {
 
         /** The key id this encryption keeps: only {@code aws:kms} and {@code aws:kms:dsse} carry one. */
         String keptKmsKeyId() {
-            return "aws:kms".equals(algorithm) || "aws:kms:dsse".equals(algorithm) ? kmsKeyId : null;
+            return usesKms() ? kmsKeyId : null;
         }
+
+        /** Whether S3 asks AWS KMS for the keys of this encryption: {@code aws:kms} and {@code aws:kms:dsse}. */
+        boolean usesKms() {
+            return "aws:kms".equals(algorithm) || "aws:kms:dsse".equals(algorithm);
+        }
+    }
+
+    /** The header a write provides encryption context pairs of its own in. */
+    static final String ENCRYPTION_CONTEXT_HEADER = "x-amz-server-side-encryption-context";
+
+    /**
+     * The encryption context pairs a write provides in {@link #ENCRYPTION_CONTEXT_HEADER}, as the PutObject reference
+     * says it holds them ("The value of this header is a Base64 encoded string of a UTF-8 encoded JSON, which contains
+     * the encryption context as key-value pairs"); null for a write sending none. Any other value is refused with the
+     * InvalidArgument S3 answers, naming the header.
+     */
+    public static Map<String, String> providedEncryptionContext(String header) {
+        if (header == null) {
+            return null;
+        }
+        JsonNode context;
+        try {
+            context = JacksonConfig.jsonMapper().readTree(StandardCharsets.UTF_8.newDecoder()
+                    .decode(ByteBuffer.wrap(Base64.getDecoder().decode(header))).toString());
+        } catch (IllegalArgumentException | CharacterCodingException | JacksonException ignored) {
+            // Not Base64, not UTF-8 or not JSON: S3 answers with its own InvalidArgument, naming the header.
+            throw malformedEncryptionContext(header);
+        }
+        if (context == null || !context.isObject()) {
+            throw malformedEncryptionContext(header);
+        }
+        Map<String, String> pairs = new LinkedHashMap<>();
+        for (Map.Entry<String, JsonNode> pair : context.properties()) {
+            if (!pair.getValue().isString()) {
+                throw malformedEncryptionContext(header);
+            }
+            pairs.put(pair.getKey(), pair.getValue().stringValue(null));
+        }
+        return pairs;
+    }
+
+    private static AwsException malformedEncryptionContext(String header) {
+        return new AwsException("InvalidArgument", "The header '" + ENCRYPTION_CONTEXT_HEADER + "' shall be"
+                + " Base64-encoded UTF-8 string holding JSON which represents a string-string map", 400,
+                Map.of("ArgumentName", ENCRYPTION_CONTEXT_HEADER, "ArgumentValue", header));
+    }
+
+    /**
+     * Whether an object or upload written to {@code bucket} under {@code encryption} uses an S3 Bucket Key: only one
+     * under SSE-KMS ("S3 Bucket Keys aren't supported for dual-layer server-side encryption with AWS Key Management
+     * Service (AWS KMS) keys (DSSE-KMS)"), as the write's {@code requested} choice says where it makes one ("you can
+     * include the x-amz-server-side-encryption-bucket-key-enabled header with a true or false value in your request,
+     * to override the bucket setting"), else as the bucket's default encryption does ("If you submit a PUT or COPY
+     * request for a KMS-encrypted object into a bucket with S3 Bucket Keys enabled, your object level operation will
+     * automatically use S3 Bucket Keys unless you disable the keys in the request header").
+     */
+    private static boolean usesBucketKey(Bucket bucket, ObjectEncryption encryption, Boolean requested) {
+        if (!"aws:kms".equals(encryption.algorithm())) {
+            return false;
+        }
+        if (requested != null) {
+            return requested;
+        }
+        XmlParser.XmlElement root = XmlParser.parseDocumentElementTree(bucket.getEncryptionConfiguration());
+        XmlParser.XmlElement rule = root == null ? null : root.child("Rule");
+        XmlParser.XmlElement enabled = rule == null ? null : rule.child("BucketKeyEnabled");
+        return enabled != null && "true".equalsIgnoreCase(enabled.text().trim());
+    }
+
+    /** The encryption context pairs an object or upload under {@code encryption} keeps: none where KMS is not used. */
+    private static Map<String, String> keptEncryptionContext(ObjectEncryption encryption, Map<String, String> pairs) {
+        return encryption.usesKms() && pairs != null ? new LinkedHashMap<>(pairs) : null;
     }
 
     /**
@@ -9806,6 +9897,7 @@ public class S3Service implements Resettable, ResourceProvider {
                 : source.getCacheControl();
         String effectiveSseKmsKeyId = new ObjectEncryption(normalizedServerSideEncryption,
                 effectiveOptions.getSseKmsKeyId()).keptKmsKeyId();
+        Boolean effectiveBucketKey = copiedBucketKey(effectiveOptions.getBucketKeyEnabled(), source);
         boolean replaceTags = "REPLACE".equalsIgnoreCase(effectiveOptions.getTaggingDirective());
         Map<String, String> effectiveTags = replaceTags
                 ? effectiveOptions.getReplacementTagging()
@@ -9861,7 +9953,8 @@ public class S3Service implements Resettable, ResourceProvider {
                 result[0] = storeObjectCopy(destBucket, destKey, body, metadata,
                         effectiveContentType, effectiveStorageClass, effectiveContentEncoding,
                         effectiveContentDisposition, effectiveCacheControl, normalizedServerSideEncryption,
-                        effectiveSseKmsKeyId, effectiveOptions, copyChecksumAlgorithm, effectiveTags);
+                        effectiveSseKmsKeyId, effectiveBucketKey, effectiveOptions, copyChecksumAlgorithm,
+                        effectiveTags);
                 if (copyAnnotations) {
                     restoreAnnotations(sourceAnnotations, destBucket, destKey, result[0]);
                 }
@@ -9885,7 +9978,8 @@ public class S3Service implements Resettable, ResourceProvider {
             result[0] = storeObjectCopy(destBucket, destKey, body, metadata,
                     effectiveContentType, effectiveStorageClass, effectiveContentEncoding,
                     effectiveContentDisposition, effectiveCacheControl, normalizedServerSideEncryption,
-                    effectiveSseKmsKeyId, effectiveOptions, copyChecksumAlgorithm, effectiveTags);
+                    effectiveSseKmsKeyId, effectiveBucketKey, effectiveOptions, copyChecksumAlgorithm,
+                    effectiveTags);
             if (copyAnnotations) {
                 restoreAnnotations(sourceAnnotations, destBucket, destKey, result[0]);
             }
@@ -9901,7 +9995,7 @@ public class S3Service implements Resettable, ResourceProvider {
                                      String effectiveContentType, String effectiveStorageClass,
                                      String effectiveContentEncoding, String effectiveContentDisposition,
                                      String effectiveCacheControl, String effectiveServerSideEncryption,
-                                     String effectiveSseKmsKeyId,
+                                     String effectiveSseKmsKeyId, Boolean effectiveBucketKey,
                                      CopyObjectOptions effectiveOptions, ChecksumAlgorithm copyChecksumAlgorithm,
                                      Map<String, String> effectiveTags) {
         return storeObject(destBucket, destKey, body.body(), effectiveContentType,
@@ -9913,6 +10007,8 @@ public class S3Service implements Resettable, ResourceProvider {
                         .withCacheControl(effectiveCacheControl)
                         .withServerSideEncryption(effectiveServerSideEncryption)
                         .withSseKmsKeyId(effectiveSseKmsKeyId)
+                        .withBucketKeyEnabled(effectiveBucketKey)
+                        .withSseKmsEncryptionContext(effectiveOptions.getSseKmsEncryptionContext())
                         .withSseCustomerAlgorithm(effectiveOptions.getSseCustomerAlgorithm())
                         .withSseCustomerKey(effectiveOptions.getSseCustomerKey())
                         .withSseCustomerKeyMd5(effectiveOptions.getSseCustomerKeyMd5())
@@ -9930,6 +10026,34 @@ public class S3Service implements Resettable, ResourceProvider {
                         .withIfMatch(effectiveOptions.getIfMatch())
                         .withIfNoneMatch(effectiveOptions.getIfNoneMatch()),
                 body.eTag());
+    }
+
+    /**
+     * The S3 Bucket Key choice a copy of {@code source} writes with: its own {@code requested} one, else the source's
+     * Bucket Key where it has one ("S3 Bucket Key settings are inherited from the bucket configuration unless the
+     * source objects already has an S3 Bucket Key configured"), else none, leaving it to the destination bucket's.
+     * The source's encryption context is not copied ("The additional encryption context of the source object won't
+     * be copied to the destination object").
+     */
+    static Boolean copiedBucketKey(Boolean requested, S3Object source) {
+        return requested != null ? requested : source != null && source.isBucketKeyEnabled() ? Boolean.TRUE : null;
+    }
+
+    /**
+     * The S3 Bucket Key choice a copy of the version {@code versionId} names of {@code bucketName}'s {@code key}, or
+     * of its current version, writes with ({@link #copiedBucketKey(Boolean, S3Object)}); its own {@code requested}
+     * one for a source S3 does not hold, which the copy reports.
+     */
+    public Boolean copiedBucketKey(Boolean requested, String bucketName, String key, String versionId) {
+        if (requested != null) {
+            return requested;
+        }
+        try {
+            return copiedBucketKey(null, getStoredObject(bucketName, key, versionId));
+        } catch (AwsException ignored) {
+            // The copy reports the source missing.
+            return null;
+        }
     }
 
     private record AnnotationSnapshot(ObjectAnnotation metadata, byte[] payload) {}
